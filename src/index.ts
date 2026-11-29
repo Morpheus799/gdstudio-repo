@@ -6,9 +6,19 @@ import { promptLegacyMigration, setupMigrationCommands, shouldRejectLegacySource
 import { setupSignServerSettingsCommand } from './signServerSettings'
 import { showUpdateNotice } from './updateNotice'
 
+// Any Listen 提供的扩展 VM 全局对象。
+declare class AbortController {
+  readonly signal: { readonly aborted: boolean }
+  abort(): void
+}
+type PlaybackSignal = AbortController['signal']
+
 const MAIN_API_URL = 'https://music-api.gdstudio.xyz/api.php'
 const CONFIG_PRELOAD_QUALITY_ON_SEARCH = 'preloadQualityOnSearch'
 const CONFIG_USE_ORG_SOURCE = 'useOrgSource'
+const PLAYBACK_URL_ATTEMPTS = 3
+const PLAYBACK_URL_RETRY_DELAY = 2000
+const PLAYBACK_URL_ATTEMPT_TIMEOUT = 8000
 
 // ========== org 音源(经签名服务器直连 GDStudio)==========
 
@@ -509,7 +519,7 @@ async function hydrateMainApiSearchItem(source: string, rawItem: Record<string, 
   meta._detailsLoaded = true
 }
 
-async function apiCallMainApi(params: Record<string, string | number | null | undefined>) {
+async function apiCallMainApi(params: Record<string, string | number | null | undefined>, playbackSignal?: PlaybackSignal) {
   const body = buildQuery(params)
 
   let resp: { statusCode?: number; body: unknown; headers?: Record<string, unknown> }
@@ -517,6 +527,7 @@ async function apiCallMainApi(params: Record<string, string | number | null | un
     resp = await apiRequest(MAIN_API_URL + '?' + body, {
       method: 'GET',
       timeout: 15000,
+      signal: playbackSignal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
         'X-Requested-With': 'XMLHttpRequest',
@@ -524,14 +535,18 @@ async function apiCallMainApi(params: Record<string, string | number | null | un
       },
     })
   } catch (err) {
-    console.error(`[gdstudio] request failed [${params.source}] types=${params.types}:`, err)
-    notifyNetworkError(params.source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] request failed [${params.source}] types=${params.types}:`, err)
+      notifyNetworkError(params.source)
+    }
     throw err
   }
   const statusCode = resp.statusCode ?? '?'
   if (statusCode !== 200) {
-    console.error(`[gdstudio] non-200 response (${statusCode}):`, typeof resp.body === 'string' ? resp.body.slice(0, 500) : JSON.stringify(resp.body).slice(0, 500))
-    notifyHttpError(statusCode, params.source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] non-200 response (${statusCode}):`, typeof resp.body === 'string' ? resp.body.slice(0, 500) : JSON.stringify(resp.body).slice(0, 500))
+      notifyHttpError(statusCode, params.source)
+    }
     throw new Error(`GDStudio API returned HTTP ${statusCode}`)
   }
   const data = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body
@@ -541,7 +556,7 @@ async function apiCallMainApi(params: Record<string, string | number | null | un
 
 // org 音源:调签名服务器的 /sign 拿成品请求,按成品请求原样直发 GDStudio。
 // 签名时效为秒级(实测 5~15s),因此每次调用都重新取签名,拿到后立即发送。
-async function apiCallOrg(params: Record<string, string | number | null | undefined>) {
+async function apiCallOrg(params: Record<string, string | number | null | undefined>, playbackSignal?: PlaybackSignal) {
   const source = String(params.source || '')
   if (!signServerUrl) {
     notifySignServerMissing(source)
@@ -566,15 +581,20 @@ async function apiCallOrg(params: Record<string, string | number | null | undefi
       method: 'GET',
       headers: signHeaders,
       timeout: 8000,
+      signal: playbackSignal,
     })
   } catch (err) {
-    console.error(`[gdstudio] sign request failed [${source}]:`, err)
-    notifyNetworkError(source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] sign request failed [${source}]:`, err)
+      notifyNetworkError(source)
+    }
     throw err
   }
   if (signResp.statusCode !== 200) {
-    console.error(`[gdstudio] sign server non-200 (${signResp.statusCode}):`, bodyPreview(signResp.body, 300))
-    notifyHttpError(signResp.statusCode ?? '?', source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] sign server non-200 (${signResp.statusCode}):`, bodyPreview(signResp.body, 300))
+      notifyHttpError(signResp.statusCode ?? '?', source)
+    }
     throw new Error(`签名服务器返回 ${signResp.statusCode}`)
   }
   let signData: {
@@ -596,22 +616,29 @@ async function apiCallOrg(params: Record<string, string | number | null | undefi
   const req = signData.req
   let resp: { statusCode?: number; body: unknown }
   try {
+    // VM 里没有 TextEncoder,用宿主提供的 dataConverter 做 utf-8 → 字节转换
+    const binary = req.body != null ? await dataConverter(String(req.body), 'utf-8', 'binary') : undefined
+    if (playbackSignal?.aborted) throw new Error('取链请求超时')
     resp = await apiRequest(req.url, {
       method: (req.method || 'POST') as never,
       headers: req.headers,
-      // VM 里没有 TextEncoder,用宿主提供的 dataConverter 做 utf-8 → 字节转换
-      binary: req.body != null ? await dataConverter(String(req.body), 'utf-8', 'binary') : undefined,
+      binary,
       timeout: 15000,
+      signal: playbackSignal,
     })
   } catch (err) {
-    console.error(`[gdstudio] direct request failed [${source}]:`, err)
-    notifyNetworkError(source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] direct request failed [${source}]:`, err)
+      notifyNetworkError(source)
+    }
     throw err
   }
   const statusCode = resp.statusCode ?? '?'
   if (statusCode !== 200) {
-    console.error(`[gdstudio] non-200 response (${statusCode}):`, bodyPreview(resp.body, 500))
-    notifyHttpError(statusCode, source)
+    if (!playbackSignal) {
+      console.error(`[gdstudio] non-200 response (${statusCode}):`, bodyPreview(resp.body, 500))
+      notifyHttpError(statusCode, source)
+    }
     throw new Error(`GDStudio upstream returned HTTP ${statusCode}`)
   }
   const data = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body
@@ -619,12 +646,15 @@ async function apiCallOrg(params: Record<string, string | number | null | undefi
   return data
 }
 
-async function apiCall(params: Record<string, string | number | null | undefined>): ReturnType<typeof apiCallMainApi> {
+async function apiCall(
+  params: Record<string, string | number | null | undefined>,
+  playbackSignal?: PlaybackSignal,
+): ReturnType<typeof apiCallMainApi> {
   await configReady
   const source = String(params.source || '')
   const logicalSource = toGdSource(source) || source
   const normalizedParams = source === logicalSource ? params : { ...params, source: logicalSource }
-  return isOrgSource(logicalSource) ? apiCallOrg(normalizedParams) : apiCallMainApi(normalizedParams)
+  return isOrgSource(logicalSource) ? apiCallOrg(normalizedParams, playbackSignal) : apiCallMainApi(normalizedParams, playbackSignal)
 }
 
 // ========== 资源操作 ==========
@@ -743,50 +773,51 @@ async function musicUrl(params: {
     await promptLegacyMigration()
     throw new Error('GDSTUDIO_IDENTITY_MIGRATION_REQUIRED')
   }
+  await configReady
+  if (isOrgSource(source) && !signServerUrl) {
+    notifySignServerMissing(source)
+    throw new Error('当前音源尚未配置')
+  }
   const hostMusicId = String(musicInfo.id || '')
   const musicId = getRawMusicId(musicInfo)
   prefetchPlaybackPic(source, musicId, hostMusicId, musicInfo)
 
-  // 从用户选择的音质开始降级:只尝试偏好档及以下(如 320k → 320,192,128),
-  // 不再像之前那样偏好档失败后先跳回 999 再往下降(org 音源白烧签名配额);
-  // 未指定/未知音质时走完整降级链
-  const allBrs = [999, 740, 320, 192, 128]
-  let brsToTry: number[] = allBrs
-  if (quality) {
-    const preferredBr = qualityToBr(quality)
-    if (preferredBr) brsToTry = allBrs.filter((br) => br <= preferredBr)
-  }
+  const br = qualityToBr(quality ?? '') ?? 999
+  const urlParams = { types: 'url', source, id: musicId, br: String(br) }
+  let lastError = ''
 
-  let lastError: Error | null = null
-
-  for (let j = 0; j < brsToTry.length; j++) {
-    const br = brsToTry[j]
+  for (let attempt = 1; attempt <= PLAYBACK_URL_ATTEMPTS; attempt++) {
+    const controller = new AbortController()
+    const timer = setTimeout(() => { controller.abort() }, PLAYBACK_URL_ATTEMPT_TIMEOUT)
     try {
-      const data = await apiCall({
-        types: 'url',
-        source,
-        id: musicId,
-        br: String(br),
-      })
+      const data = await apiCall(urlParams, controller.signal)
+      if (controller.signal.aborted) throw new Error('取链请求超时')
+      if (!data?.url) throw new Error('接口未返回播放链接')
 
-      if (data && data.url) {
-        const actualBr = data.br != null ? Number(data.br) : br
-        const meta = musicInfo.meta as Record<string, unknown> | undefined
-        if (meta) meta.qualitys = buildQualitysFromBr(actualBr)
-        void updatePlayingMusicQuality(source, hostMusicId, actualBr)
-        return { url: String(data.url), quality: brToQuality(actualBr) }
-      }
+      const reportedBr = Number(data.br)
+      const actualBr = Number.isFinite(reportedBr) && reportedBr > 0 ? reportedBr : br
+      const meta = musicInfo.meta as Record<string, unknown> | undefined
+      if (meta) meta.qualitys = buildQualitysFromBr(actualBr)
+      void updatePlayingMusicQuality(source, hostMusicId, actualBr)
+      return { url: String(data.url), quality: brToQuality(actualBr) }
     } catch (err) {
-      lastError = err as Error
+      lastError = controller.signal.aborted ? '取链请求超时' : err instanceof Error ? err.message : String(err)
+      console.warn(`[gdstudio] playback URL failed [${source}] id=${musicId} br=${br} attempt=${attempt}: ${lastError}`)
+    } finally {
+      clearTimeout(timer)
+    }
+    if (attempt < PLAYBACK_URL_ATTEMPTS) {
+      await new Promise<void>((resolve) => { setTimeout(resolve, PLAYBACK_URL_RETRY_DELAY) })
     }
   }
 
-  // 全档失败抛错而不是返回占位符:宿主会把返回的 url 存进 SQLite 缓存,
-  // './gdstudio-no-url' 这类占位符能通过宿主的 allowedUrl 校验,一旦入缓存
-  // 就永久毒化该歌曲(后续播放永远命中坏缓存,不再请求真实 API);
-  // 抛错则宿主不写缓存,还会尝试其他扩展源并正常报播放失败
-  if (lastError) console.error(`[gdstudio] No URL available for ${source}:${musicId}:`, lastError.message)
-  throw new Error(`[${source}] No URL available for ${musicId}${lastError ? `: ${lastError.message}` : ''}`)
+  const message = `GD音乐台 [${toGdSource(source) ?? source}] ${brToQuality(br)} 取链失败（已尝试 ${PLAYBACK_URL_ATTEMPTS} 次）：${lastError}`
+  const now = Date.now()
+  if (now - lastErrorNotifyAt >= ERROR_NOTIFY_INTERVAL) {
+    lastErrorNotifyAt = now
+    showErrorToast(message)
+  }
+  throw new Error(message)
 }
 
 async function musicPic(params: {
