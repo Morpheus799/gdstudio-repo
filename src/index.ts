@@ -7,8 +7,13 @@ import { setupSignServerSettingsCommand } from './signServerSettings'
 import { showUpdateNotice } from './updateNotice'
 
 // Any Listen 提供的扩展 VM 全局对象。
+interface PlaybackAbortSignal {
+  readonly aborted: boolean
+  addEventListener?: (type: 'abort', listener: () => void, options?: { once?: boolean }) => void
+  removeEventListener?: (type: 'abort', listener: () => void) => void
+}
 declare class AbortController {
-  readonly signal: { readonly aborted: boolean }
+  readonly signal: PlaybackAbortSignal
   abort(): void
 }
 type PlaybackSignal = AbortController['signal']
@@ -19,6 +24,24 @@ const CONFIG_USE_ORG_SOURCE = 'useOrgSource'
 const PLAYBACK_URL_ATTEMPTS = 3
 const PLAYBACK_URL_RETRY_DELAY = 2000
 const PLAYBACK_URL_ATTEMPT_TIMEOUT = 8000
+// Public API advertises 5 requests / 10 seconds and 10 requests / minute.
+// Keep a safety margin below both limits for retries and clock-boundary jitter.
+const MAIN_API_RATE_LIMITS = [
+  { windowMs: 10_000, maxRequests: 4 },
+  { windowMs: 60_000, maxRequests: 8 },
+] as const
+// Covers are useful but must not consume every slot while the user is waiting
+// to play a song. Reserve capacity for interactive requests.
+const MAIN_API_BACKGROUND_PRIORITY = 3
+const MAIN_API_BACKGROUND_RATE_LIMITS = [
+  { windowMs: 10_000, maxRequests: 2 },
+  { windowMs: 60_000, maxRequests: 5 },
+] as const
+const MAIN_API_QUEUE_RECHECK_INTERVAL = 100
+const MAIN_API_NETWORK_COOLDOWN = 5_000
+const MAIN_API_CHALLENGE_COOLDOWN = 60_000
+const MAIN_API_BUSY_COOLDOWN = 10_000
+const MAIN_API_GATEWAY_COOLDOWN = 15_000
 
 // ========== org 音源(经签名服务器直连 GDStudio)==========
 
@@ -393,6 +416,210 @@ function buildMusicInfo(item: Record<string, unknown>, source: string, actualBr?
 
 // ========== API 请求辅助 ==========
 
+class MainApiRequestError extends Error {
+  readonly statusCode: number | undefined
+  readonly retryable: boolean
+
+  constructor(message: string, options: { statusCode?: number; retryable: boolean; cause?: unknown }) {
+    super(message, { cause: options.cause })
+    this.name = 'MainApiRequestError'
+    this.statusCode = options.statusCode
+    this.retryable = options.retryable
+  }
+}
+
+interface MainApiRawResponse {
+  statusCode?: number
+  body: unknown
+  headers?: Record<string, string | string[] | undefined>
+}
+
+interface MainApiQueueEntry {
+  priority: number
+  signal?: PlaybackSignal
+  run: () => Promise<MainApiRawResponse>
+  resolve: (value: MainApiRawResponse) => void
+  reject: (reason?: unknown) => void
+}
+
+const mainApiQueue: MainApiQueueEntry[] = []
+const mainApiRequestStarts: Array<{ startedAt: number; priority: number }> = []
+let mainApiCooldownUntil = 0
+let mainApiQueueRunning = false
+
+function getHeader(headers: Record<string, string | string[] | undefined> | undefined, name: string) {
+  if (!headers) return undefined
+  const target = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) return headers[key]
+  }
+  return undefined
+}
+
+function parseRetryAfterMs(headers: Record<string, string | string[] | undefined> | undefined) {
+  const raw = getHeader(headers, 'retry-after')
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (!value) return 0
+  const seconds = Number(value)
+  if (Number.isFinite(seconds) && seconds >= 0) return seconds * 1000
+  const date = Date.parse(value)
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0
+}
+
+function getMainApiCooldownMs(statusCode: number, headers: Record<string, string | string[] | undefined> | undefined) {
+  let defaultMs = 0
+  if (statusCode === 403 || statusCode === 429) defaultMs = MAIN_API_CHALLENGE_COOLDOWN
+  else if (statusCode === 503) defaultMs = MAIN_API_BUSY_COOLDOWN
+  else if (statusCode >= 520 && statusCode <= 524) defaultMs = MAIN_API_GATEWAY_COOLDOWN
+  return Math.max(defaultMs, parseRetryAfterMs(headers))
+}
+
+function isRetryableMainApiStatus(statusCode: number) {
+  return (
+    statusCode === 408 ||
+    statusCode === 425 ||
+    statusCode === 429 ||
+    statusCode === 500 ||
+    statusCode === 502 ||
+    statusCode === 503 ||
+    statusCode === 504 ||
+    (statusCode >= 520 && statusCode <= 524)
+  )
+}
+
+function noteMainApiCooldown(durationMs: number) {
+  if (durationMs > 0) mainApiCooldownUntil = Math.max(mainApiCooldownUntil, Date.now() + durationMs)
+}
+
+function getMainApiRequestPriority(params: Record<string, string | number | null | undefined>) {
+  if (params.types === 'url') return 0
+  if (params.types === 'search') return 1
+  if (params.types === 'lyric') return 2
+  return 3
+}
+
+async function waitForMainApiSlot(delayMs: number, signal?: PlaybackSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new MainApiRequestError('请求已取消', { retryable: false }))
+      return
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const cleanup = () => {
+      if (timer != null) clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(new MainApiRequestError('请求已取消', { retryable: false }))
+    }
+    timer = setTimeout(() => {
+      cleanup()
+      if (signal?.aborted) {
+        reject(new MainApiRequestError('请求已取消', { retryable: false }))
+      } else {
+        resolve()
+      }
+    }, delayMs)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
+function getMainApiNextAllowedTime(now: number, priority: number) {
+  while (mainApiRequestStarts.length && mainApiRequestStarts[0].startedAt <= now - MAIN_API_RATE_LIMITS[1].windowMs) {
+    mainApiRequestStarts.shift()
+  }
+
+  let nextAllowed = mainApiCooldownUntil
+  for (const { windowMs, maxRequests } of MAIN_API_RATE_LIMITS) {
+    const recent = mainApiRequestStarts.filter(({ startedAt }) => startedAt > now - windowMs)
+    if (recent.length >= maxRequests) {
+      nextAllowed = Math.max(nextAllowed, recent[recent.length - maxRequests].startedAt + windowMs)
+    }
+  }
+  if (priority >= MAIN_API_BACKGROUND_PRIORITY) {
+    for (const { windowMs, maxRequests } of MAIN_API_BACKGROUND_RATE_LIMITS) {
+      const recent = mainApiRequestStarts.filter(
+        (start) => start.priority >= MAIN_API_BACKGROUND_PRIORITY && start.startedAt > now - windowMs
+      )
+      if (recent.length >= maxRequests) {
+        nextAllowed = Math.max(nextAllowed, recent[recent.length - maxRequests].startedAt + windowMs)
+      }
+    }
+  }
+  return Math.max(now, nextAllowed)
+}
+
+function rejectAbortedMainApiRequests() {
+  for (let index = mainApiQueue.length - 1; index >= 0; index--) {
+    const entry = mainApiQueue[index]
+    if (!entry.signal?.aborted) continue
+    mainApiQueue.splice(index, 1)
+    entry.reject(new MainApiRequestError('请求已取消', { retryable: false }))
+  }
+}
+
+async function drainMainApiQueue() {
+  if (mainApiQueueRunning) return
+  mainApiQueueRunning = true
+  try {
+    while (true) {
+      rejectAbortedMainApiRequests()
+      const entry = mainApiQueue[0]
+      if (!entry) return
+
+      const now = Date.now()
+      const nextAllowed = getMainApiNextAllowedTime(now, entry.priority)
+      if (nextAllowed > now) {
+        try {
+          // Re-check periodically so newly queued interactive work can jump
+          // ahead of a background task waiting for the next quota slot.
+          await waitForMainApiSlot(Math.min(nextAllowed - now, MAIN_API_QUEUE_RECHECK_INTERVAL), entry.signal)
+        } catch (err) {
+          const index = mainApiQueue.indexOf(entry)
+          if (index >= 0) mainApiQueue.splice(index, 1)
+          entry.reject(err)
+        }
+        continue
+      }
+
+      mainApiQueue.shift()
+      if (entry.signal?.aborted) {
+        entry.reject(new MainApiRequestError('请求已取消', { retryable: false }))
+        continue
+      }
+
+      // Reserve a rate-limit slot before starting the request. Requests remain
+      // serial, so one slow call cannot overlap with a burst of queued calls.
+      mainApiRequestStarts.push({ startedAt: now, priority: entry.priority })
+      try {
+        entry.resolve(await entry.run())
+      } catch (err) {
+        entry.reject(err)
+      }
+    }
+  } finally {
+    mainApiQueueRunning = false
+    if (mainApiQueue.length) void drainMainApiQueue()
+  }
+}
+
+async function scheduleMainApiRequest(
+  params: Record<string, string | number | null | undefined>,
+  signal: PlaybackSignal | undefined,
+  run: () => Promise<MainApiRawResponse>
+) {
+  const priority = getMainApiRequestPriority(params)
+  return new Promise<MainApiRawResponse>((resolve, reject) => {
+    const entry: MainApiQueueEntry = { priority, signal, run, resolve, reject }
+    const nextLowerPriorityIndex = mainApiQueue.findIndex((queued) => queued.priority > priority)
+    if (nextLowerPriorityIndex < 0) mainApiQueue.push(entry)
+    else mainApiQueue.splice(nextLowerPriorityIndex, 0, entry)
+    void drainMainApiQueue()
+  })
+}
+
 const picGettingPromises = new Map<string, Promise<string>>()
 
 function buildResourceCacheKey(source: string, musicId: string) {
@@ -491,63 +718,57 @@ async function fetchMusicPic(source: string, musicInfo: Record<string, unknown>)
   return promise
 }
 
-async function detectMainApiQuality(source: string, musicId: string) {
-  try {
-    const data = await apiCall({
-      types: 'url',
-      source,
-      id: musicId,
-      br: '999',
-    })
-    if (data && data.url) return data.br != null ? Number(data.br) : 128
-  } catch (_err) { /* ignore */ }
-  return 128
-}
-
-async function hydrateMainApiSearchItem(source: string, rawItem: Record<string, unknown>, musicInfo: MusicInfo) {
-  const meta = musicInfo.meta as Record<string, unknown>
-  if (meta._detailsLoaded) return
-
-  const musicId = String(rawItem.id || musicInfo.id)
-  const [actualBr, picUrl] = await Promise.all([
-    preloadQualityOnSearch ? detectMainApiQuality(source, musicId) : Promise.resolve(null),
-    fetchMusicPic(source, musicInfo as unknown as Record<string, unknown>).catch(() => null),
-  ])
-
-  if (actualBr) meta.qualitys = buildQualitysFromBr(actualBr)
-  if (picUrl) meta.picUrl = picUrl
-  meta._detailsLoaded = true
-}
-
 async function apiCallMainApi(params: Record<string, string | number | null | undefined>, playbackSignal?: PlaybackSignal) {
   const body = buildQuery(params)
 
-  let resp: { statusCode?: number; body: unknown; headers?: Record<string, unknown> }
+  let resp: MainApiRawResponse
   try {
-    resp = await apiRequest(MAIN_API_URL + '?' + body, {
-      method: 'GET',
-      timeout: 15000,
-      signal: playbackSignal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'X-Requested-With': 'XMLHttpRequest',
-        Referer: 'https://music.gdstudio.org/',
-      },
+    resp = await scheduleMainApiRequest(params, playbackSignal, async () => {
+      try {
+        const response = await apiRequest(MAIN_API_URL + '?' + body, {
+          method: 'GET',
+          timeout: 15000,
+          signal: playbackSignal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'X-Requested-With': 'XMLHttpRequest',
+            Referer: 'https://music.gdstudio.org/',
+          },
+        })
+        const responseStatus = Number(response.statusCode)
+        if (Number.isFinite(responseStatus) && responseStatus !== 200) {
+          noteMainApiCooldown(getMainApiCooldownMs(responseStatus, response.headers))
+        }
+        return response
+      } catch (err) {
+        // The host HTTP client already retries transient network failures.
+        // Pause separate logical requests too so a retry loop cannot refill
+        // the queue immediately.
+        noteMainApiCooldown(MAIN_API_NETWORK_COOLDOWN)
+        throw err
+      }
     })
   } catch (err) {
+    if (playbackSignal?.aborted) throw err
     if (!playbackSignal) {
       console.error(`[gdstudio] request failed [${params.source}] types=${params.types}:`, err)
       notifyNetworkError(params.source)
     }
-    throw err
+    const detail = err instanceof Error ? err.message : String(err)
+    throw new MainApiRequestError(`GDStudio API 请求失败: ${detail}`, { retryable: true, cause: err })
   }
-  const statusCode = resp.statusCode ?? '?'
+  const statusCode = resp.statusCode ?? 0
   if (statusCode !== 200) {
+    const numericStatusCode = Number(statusCode)
+    const retryableStatus = Number.isFinite(numericStatusCode) && isRetryableMainApiStatus(numericStatusCode)
     if (!playbackSignal) {
       console.error(`[gdstudio] non-200 response (${statusCode}):`, typeof resp.body === 'string' ? resp.body.slice(0, 500) : JSON.stringify(resp.body).slice(0, 500))
       notifyHttpError(statusCode, params.source)
     }
-    throw new Error(`GDStudio API returned HTTP ${statusCode}`)
+    throw new MainApiRequestError(`GDStudio API returned HTTP ${statusCode}`, {
+      statusCode: Number.isFinite(numericStatusCode) ? numericStatusCode : undefined,
+      retryable: retryableStatus,
+    })
   }
   const data = typeof resp.body === 'string' ? JSON.parse(resp.body) : resp.body
   if (params.types === 'search') logSearchResponse(params.source, data)
@@ -695,7 +916,11 @@ async function fetchSearchBatch(source: string, name: string, page: number, coun
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err)
       console.error(`[gdstudio] search request failed [${source}]:`, err)
-      notifyNetworkError(source)
+      if (err instanceof MainApiRequestError) {
+        if (!err.retryable) break
+      } else {
+        notifyNetworkError(source)
+      }
       if (retry < 1) {
         await new Promise<void>((resolve) => { setTimeout(resolve, 500) })
       }
@@ -746,13 +971,9 @@ async function musicSearch(params: {
   // Each search owns its cache object, so a late request cannot overwrite a new query.
   const { list, total } = await searchCache.pagination.getPage(page, limit)
 
-  // org 音源不预加载音质/封面:每次签名请求都占上游配额,搜索界面严禁嗅探(防限流)
-  if (!isOrgSource(source)) {
-    await Promise.all(list.map(async (item) => {
-      await hydrateMainApiSearchItem(source, item.raw, item.musicInfo)
-    }))
-  }
-
+  // Search responses already include pic_id/lyric_id. Do not turn one search
+  // into a burst of per-item URL and cover requests; those resources are
+  // fetched lazily by the host (or when the user plays the song).
   return {
     list: list.map((item) => item.musicInfo),
     total,
@@ -780,13 +1001,15 @@ async function musicUrl(params: {
   }
   const hostMusicId = String(musicInfo.id || '')
   const musicId = getRawMusicId(musicInfo)
-  prefetchPlaybackPic(source, musicId, hostMusicId, musicInfo)
 
   const br = qualityToBr(quality ?? '') ?? 999
   const urlParams = { types: 'url', source, id: musicId, br: String(br) }
   let lastError = ''
+  let attemptsMade = 0
+  let shouldRetry = true
 
   for (let attempt = 1; attempt <= PLAYBACK_URL_ATTEMPTS; attempt++) {
+    attemptsMade = attempt
     const controller = new AbortController()
     const timer = setTimeout(() => { controller.abort() }, PLAYBACK_URL_ATTEMPT_TIMEOUT)
     try {
@@ -799,19 +1022,23 @@ async function musicUrl(params: {
       const meta = musicInfo.meta as Record<string, unknown> | undefined
       if (meta) meta.qualitys = buildQualitysFromBr(actualBr)
       void updatePlayingMusicQuality(source, hostMusicId, actualBr)
+      // A cover is optional playback decoration; fetch it only after the
+      // audio URL succeeds instead of spending quota on doomed plays.
+      prefetchPlaybackPic(source, musicId, hostMusicId, musicInfo)
       return { url: String(data.url), quality: brToQuality(actualBr) }
     } catch (err) {
       lastError = controller.signal.aborted ? '取链请求超时' : err instanceof Error ? err.message : String(err)
       console.warn(`[gdstudio] playback URL failed [${source}] id=${musicId} br=${br} attempt=${attempt}: ${lastError}`)
+      if (err instanceof MainApiRequestError && !err.retryable) shouldRetry = false
     } finally {
       clearTimeout(timer)
     }
-    if (attempt < PLAYBACK_URL_ATTEMPTS) {
+    if (attempt < PLAYBACK_URL_ATTEMPTS && shouldRetry) {
       await new Promise<void>((resolve) => { setTimeout(resolve, PLAYBACK_URL_RETRY_DELAY) })
-    }
+    } else break
   }
 
-  const message = `GD音乐台 [${toGdSource(source) ?? source}] ${brToQuality(br)} 取链失败（已尝试 ${PLAYBACK_URL_ATTEMPTS} 次）：${lastError}`
+  const message = `GD音乐台 [${toGdSource(source) ?? source}] ${brToQuality(br)} 取链失败（已尝试 ${attemptsMade} 次）：${lastError}`
   const now = Date.now()
   if (now - lastErrorNotifyAt >= ERROR_NOTIFY_INTERVAL) {
     lastErrorNotifyAt = now
