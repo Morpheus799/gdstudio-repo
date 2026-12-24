@@ -422,7 +422,6 @@ class MainApiRequestError extends Error {
 
   constructor(message: string, options: { statusCode?: number; retryable: boolean; cause?: unknown }) {
     super(message, { cause: options.cause })
-    this.name = 'MainApiRequestError'
     this.statusCode = options.statusCode
     this.retryable = options.retryable
   }
