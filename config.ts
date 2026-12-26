@@ -67,7 +67,8 @@ const config: ExtensionConfig = {
       {
         field: 'preloadQualityOnSearch',
         name: '搜索时预加载音质',
-        description: '仅影响网易云音乐、酷我音乐、JOOX、哔哩哔哩四个主 API 音源。',
+        description:
+          '仅影响网易云音乐、酷我音乐、JOOX、哔哩哔哩四个主 API 音源；只提供 128k 占位选项，不会为搜索结果额外请求播放地址。',
         type: 'boolean',
         default: true,
       },
